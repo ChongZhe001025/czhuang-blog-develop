@@ -1,227 +1,129 @@
-安全刪除舊的 EKS 相關**非預設安全群組**，並先移除其他安全群組對它的引用。
+# 刪除 EKS 安全群組前先檢查相依性
 
----
+ENI 已解除附掛，不代表 Security Group 已無人使用或可以安全刪除：其他 Security Group 可能仍引用它，且它也可能有 VPC 關聯。
 
-## 快速重點
+本文提供一個唯讀分析器，列出 EC2 API 可查到的這些關係，供操作者檢視。它不判斷群組是否已廢棄、不核准刪除，也不會修改 AWS 資源。
 
-1. **預設安全群組無法刪除**（只能清除其中的規則）。
-2. 確認目標安全群組沒有附掛任何 ENI。
-3. 使用 cleanup script v2：
-   - 移除其他安全群組中對目標群組的輸入／輸出規則引用，包含自我引用。
-   - 引用清除後，再刪除安全群組。
-4. 若遇到 `DependencyViolation`：
-   - 重新執行腳本；若問題持續，檢查 ELB／NLB、VPC Endpoint、RDS 或 EFS 是否仍在使用該群組。
+## 分析器會檢查什麼
 
----
+- 呼叫者帳戶、目標安全群組擁有者、目標群組 ID 與 VPC ID。
+- 目前列出該安全群組的 Network Interface。
+- 列出 Ingress 或 Egress 規則引用目標群組的 Security Group ID；不輸出符合條件的規則細節，例如權限、協定或連接埠範圍。
+- API 回報的目標群組 VPC 關聯。
+
+分析器會分別發出多個唯讀查詢，輸出不是同一時間點的原子快照。EC2 文件說明資源變更可能不會立即反映在後續查詢中；若剛變更過資源，請等狀態傳播後重新分析，再進行任何另行核准的操作。
 
 ## 需求條件
 
-- 已安裝 `awscli`，並使用正確的 Profile 與 Region 完成驗證。
-- 已安裝 `jq`。
-- 設定環境變數：
+- Bash、支援 `ec2 describe-security-group-vpc-associations` 的 AWS CLI v2，以及 `jq`。
+- 目標帳戶憑證。將 `AWS_PROFILE` 設為預期的本機 Profile，或設定預設憑證。分析器會呼叫 `sts get-caller-identity`，並比對明確指定的預期帳戶。AWS 不要求為 `GetCallerIdentity` 額外授予 IAM 權限。
+- 唯讀權限：`ec2:DescribeSecurityGroups`、`ec2:DescribeNetworkInterfaces` 與 `ec2:DescribeSecurityGroupVpcAssociations`。
 
-```bash
-export REGION="your-aws-region"
-export PROFILE="your-aws-profile"
-```
+Region 會明確傳給 AWS CLI；腳本不自行維護 Region 名稱清單。若指定 Region 無法執行這些唯讀查詢，分析器會停止並回報 CLI／API 錯誤。
 
+## 唯讀分析器
 
----
-
-## 清理腳本
-
-將檔案儲存為 `sg-force-delete.sh`。
-支援 Dry Run：設定 `DRY_RUN=true` 可預覽預計執行的變更，不會實際操作。
+將以下內容儲存為 `sg-dependency-analyzer.sh`。
 
 ```bash
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
-# Usage:
-#   REGION=your-aws-region PROFILE=your-aws-profile ./sg-force-delete.sh sg-aaa sg-bbb ...
-#   DRY_RUN=true REGION=your-aws-region PROFILE=your-aws-profile ./sg-force-delete.sh sg-aaa sg-bbb ...
+EXPECTED_ACCOUNT=""
+REGION=""
+EXPECTED_VPC=""
+GROUP_ID=""
 
-REGION="${REGION:-ap-southeast-2}"
-PROFILE="${PROFILE:-default}"
-DRY_RUN="${DRY_RUN:-false}"
+usage() {
+  cat <<'USAGE'
+Usage:
+  sg-dependency-analyzer.sh --expected-account ACCOUNT_ID --region REGION \
+    --vpc-id VPC_ID --group-id SG_ID
 
-command -v jq >/dev/null 2>&1 || { echo "Please install jq first"; exit 1; }
-
-# Build ingress permissions referencing target SG
-build_ingress_perms() {
-  local ref_json="$1" target_sg="$2"
-  echo "$ref_json" | jq --arg SG "$target_sg" '
-    (.SecurityGroups[0].IpPermissions // [])
-    | map(
-        . as $p
-        | ($p.UserIdGroupPairs // [])
-        | map(select(.GroupId == $SG))
-        | select(length > 0)
-        | { IpProtocol: $p.IpProtocol }
-          + (if $p.FromPort != null then { FromPort: $p.FromPort, ToPort: $p.ToPort } else {} end)
-          + { UserIdGroupPairs: . }
-      )
-  '
+This tool performs read-only discovery. It does not delete groups or change rules.
+USAGE
 }
 
-# Build egress permissions referencing target SG
-build_egress_perms() {
-  local ref_json="$1" target_sg="$2"
-  echo "$ref_json" | jq --arg SG "$target_sg" '
-    (.SecurityGroups[0].IpPermissionsEgress // [])
-    | map(
-        . as $p
-        | ($p.UserIdGroupPairs // [])
-        | map(select(.GroupId == $SG))
-        | select(length > 0)
-        | { IpProtocol: $p.IpProtocol }
-          + (if $p.FromPort != null then { FromPort: $p.FromPort, ToPort: $p.ToPort } else {} end)
-          + { UserIdGroupPairs: . }
-      )
-  '
+fail() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
 }
 
-for TARGET_SG in "$@"; do
-  echo "===================================================="
-  echo "Target SG: $TARGET_SG   (Region=$REGION Profile=$PROFILE)"
-  echo "----------------------------------------------------"
-
-  if ! SG_JSON=$(aws ec2 describe-security-groups \
-      --group-ids "$TARGET_SG" \
-      --region "$REGION" --profile "$PROFILE" --output json); then
-    echo "Failed to describe $TARGET_SG; check permissions, account and region." >&2
-    exit 1
-  fi
-
-  if [[ -z "$SG_JSON" || "$SG_JSON" == "null" || $(echo "$SG_JSON" | jq '.SecurityGroups | length') -eq 0 ]]; then
-    echo "SG $TARGET_SG not found (already deleted, wrong region/account). Skipping."
-    continue
-  fi
-
-  SG_NAME=$(echo "$SG_JSON" | jq -r '.SecurityGroups[0].GroupName')
-  VPC_ID=$(echo "$SG_JSON" | jq -r '.SecurityGroups[0].VpcId')
-
-  if [[ "$SG_NAME" == "default" ]]; then
-    echo "⏭$TARGET_SG is a default SG. Cannot delete. Skipping."
-    continue
-  fi
-
-  echo "Name: $SG_NAME   VPC: $VPC_ID"
-
-  # Check ENIs
-  ENI_CNT=$(aws ec2 describe-network-interfaces     --filters "Name=group-id,Values=$TARGET_SG"     --region "$REGION" --profile "$PROFILE" --output json | jq '.NetworkInterfaces | length')
-  echo "ENI attachments: $ENI_CNT"
-  if [[ "$ENI_CNT" -gt 0 ]]; then
-    echo "$TARGET_SG is still attached to ENIs. Please detach first."
-    continue
-  fi
-
-  # Find referencing SGs
-  IN_REF_JSON=$(aws ec2 describe-security-groups     --filters "Name=ip-permission.group-id,Values=$TARGET_SG"     --region "$REGION" --profile "$PROFILE" --output json)
-
-  OUT_REF_JSON=$(aws ec2 describe-security-groups     --filters "Name=egress.ip-permission.group-id,Values=$TARGET_SG"     --region "$REGION" --profile "$PROFILE" --output json)
-
-  IN_SG_IDS=($(echo "$IN_REF_JSON"  | jq -r '.SecurityGroups[]?.GroupId'))
-  OUT_SG_IDS=($(echo "$OUT_REF_JSON" | jq -r '.SecurityGroups[]?.GroupId'))
-
-  [[ " ${IN_SG_IDS[*]} " != *" $TARGET_SG "* ]] && IN_SG_IDS+=("$TARGET_SG")
-  [[ " ${OUT_SG_IDS[*]} " != *" $TARGET_SG "* ]] && OUT_SG_IDS+=("$TARGET_SG")
-
-  # Revoke ingress
-  if [[ ${#IN_SG_IDS[@]} -gt 0 ]]; then
-    echo "Revoking Ingress from: ${IN_SG_IDS[*]}"
-    for REF_SG in "${IN_SG_IDS[@]}"; do
-      REF_JSON=$(aws ec2 describe-security-groups --group-ids "$REF_SG"         --region "$REGION" --profile "$PROFILE" --output json)
-      PERMS=$(build_ingress_perms "$REF_JSON" "$TARGET_SG")
-      if [[ $(echo "$PERMS" | jq 'length') -gt 0 ]]; then
-        if [[ "$DRY_RUN" == "true" ]]; then
-          echo "  (dry-run) Would revoke ingress from $REF_SG"
-        else
-          aws ec2 revoke-security-group-ingress             --group-id "$REF_SG"             --ip-permissions "$PERMS"             --region "$REGION" --profile "$PROFILE"
-          echo " Revoked ingress from $REF_SG"
-        fi
-      fi
-    done
-  else
-    echo "No ingress references"
-  fi
-
-  # Revoke egress
-  if [[ ${#OUT_SG_IDS[@]} -gt 0 ]]; then
-    echo " Revoking Egress from: ${OUT_SG_IDS[*]}"
-    for REF_SG in "${OUT_SG_IDS[@]}"; do
-      REF_JSON=$(aws ec2 describe-security-groups --group-ids "$REF_SG"         --region "$REGION" --profile "$PROFILE" --output json)
-      PERMS=$(build_egress_perms "$REF_JSON" "$TARGET_SG")
-      if [[ $(echo "$PERMS" | jq 'length') -gt 0 ]]; then
-        if [[ "$DRY_RUN" == "true" ]]; then
-          echo "  (dry-run) Would revoke egress from $REF_SG"
-        else
-          aws ec2 revoke-security-group-egress             --group-id "$REF_SG"             --ip-permissions "$PERMS"             --region "$REGION" --profile "$PROFILE"
-          echo "  Revoked egress from $REF_SG"
-        fi
-      fi
-    done
-  else
-    echo "✔️ No egress references"
-  fi
-
-  # Attempt deletion
-  if [[ "$DRY_RUN" == "true" ]]; then
-    echo "(dry-run) Would delete $TARGET_SG"
-  else
-    echo "Attempting to delete $TARGET_SG ..."
-    aws ec2 delete-security-group       --group-id "$TARGET_SG"       --region "$REGION" --profile "$PROFILE"
-    echo "Deleted: $TARGET_SG"
-  fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --expected-account) [[ $# -ge 2 ]] || fail 'missing value for --expected-account'; EXPECTED_ACCOUNT="$2"; shift 2 ;;
+    --region) [[ $# -ge 2 ]] || fail 'missing value for --region'; REGION="$2"; shift 2 ;;
+    --vpc-id) [[ $# -ge 2 ]] || fail 'missing value for --vpc-id'; EXPECTED_VPC="$2"; shift 2 ;;
+    --group-id) [[ $# -ge 2 ]] || fail 'missing value for --group-id'; GROUP_ID="$2"; shift 2 ;;
+    --help|-h) usage; exit 0 ;;
+    *) usage >&2; fail "unknown argument: $1" ;;
+  esac
 done
+
+[[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]] || fail 'provide an explicit 12-digit --expected-account'
+[[ -n "$REGION" ]] || fail 'provide an explicit --region; the AWS CLI/API will validate it'
+[[ "$EXPECTED_VPC" =~ ^vpc-[0-9a-f]+$ ]] || fail 'provide an explicit --vpc-id'
+[[ "$GROUP_ID" =~ ^sg-[0-9a-f]+$ ]] || fail 'provide one explicit --group-id'
+command -v aws >/dev/null 2>&1 || fail 'aws CLI is required'
+command -v jq >/dev/null 2>&1 || fail 'jq is required'
+
+CALLER_ACCOUNT="$(aws sts get-caller-identity --query Account --output text --region "$REGION")"
+[[ "$CALLER_ACCOUNT" == "$EXPECTED_ACCOUNT" ]] || fail 'caller account does not match --expected-account'
+
+GROUP_JSON="$(aws ec2 describe-security-groups --group-ids "$GROUP_ID" --region "$REGION" --output json)"
+[[ "$(jq '.SecurityGroups | length' <<<"$GROUP_JSON")" == 1 ]] || fail 'expected exactly one security group'
+[[ "$(jq -r '.SecurityGroups[0].GroupId' <<<"$GROUP_JSON")" == "$GROUP_ID" ]] || fail 'returned group ID does not match target'
+GROUP_NAME="$(jq -r '.SecurityGroups[0].GroupName' <<<"$GROUP_JSON")"
+GROUP_OWNER="$(jq -r '.SecurityGroups[0].OwnerId' <<<"$GROUP_JSON")"
+GROUP_VPC="$(jq -r '.SecurityGroups[0].VpcId' <<<"$GROUP_JSON")"
+[[ "$GROUP_OWNER" == "$EXPECTED_ACCOUNT" ]] || fail 'target group owner does not match --expected-account'
+[[ "$GROUP_VPC" == "$EXPECTED_VPC" ]] || fail 'target group VPC does not match --vpc-id'
+
+ENI_JSON="$(aws ec2 describe-network-interfaces --filters "Name=group-id,Values=$GROUP_ID" --region "$REGION" --output json)"
+ENI_IDS="$(jq -r '[.NetworkInterfaces[]?.NetworkInterfaceId] | sort | join(", ")' <<<"$ENI_JSON")"
+INGRESS_JSON="$(aws ec2 describe-security-groups --filters "Name=ip-permission.group-id,Values=$GROUP_ID" --region "$REGION" --output json)"
+INGRESS_REFS="$(jq -r '[.SecurityGroups[]?.GroupId] | unique | sort | join(", ")' <<<"$INGRESS_JSON")"
+EGRESS_JSON="$(aws ec2 describe-security-groups --filters "Name=egress.ip-permission.group-id,Values=$GROUP_ID" --region "$REGION" --output json)"
+EGRESS_REFS="$(jq -r '[.SecurityGroups[]?.GroupId] | unique | sort | join(", ")' <<<"$EGRESS_JSON")"
+ASSOCIATIONS_JSON="$(aws ec2 describe-security-group-vpc-associations --filters "Name=group-id,Values=$GROUP_ID" --region "$REGION" --output json)"
+VPC_ASSOCIATIONS="$(jq -r '[.SecurityGroupVpcAssociations[]? | select(.State != "disassociated") | "\(.VpcId) [\(.State)]"] | sort | join(", ")' <<<"$ASSOCIATIONS_JSON")"
+
+printf 'Security Group Dependency Analysis (read-only)\n'
+printf '  Account: %s\n  Region: %s\n  VPC: %s\n  Security group: %s (%s)\n' \
+  "$CALLER_ACCOUNT" "$REGION" "$GROUP_VPC" "$GROUP_ID" "$GROUP_NAME"
+printf '  ENIs associated with this Security Group: %s\n' "${ENI_IDS:-none reported}"
+printf '  Inbound security-group references: %s\n' "${INGRESS_REFS:-none reported}"
+printf '  Outbound security-group references: %s\n' "${EGRESS_REFS:-none reported}"
+printf '  VPC associations: %s\n' "${VPC_ASSOCIATIONS:-none reported}"
+printf '\nNo AWS resources or security-group rules were changed.\n'
+printf 'Queries cover STS caller identity and EC2 relationships only; no EKS dependency graph is built.\n'
+printf 'This report is not deletion approval or proof that no external/IaC reference exists.\n'
+printf 'The queries are separate observations, not an atomic snapshot. Recheck before any separately approved change.\n'
 ```
 
+## 執行分析
 
----
-
-## 使用方式
+先將環境變數設為預期的操作範圍，再執行分析器；下列命令不會填入任何帳戶或資源識別值。
 
 ```bash
-chmod +x sg-force-delete.sh
-
-# Normal mode
-./sg-force-delete.sh sg-aaa sg-bbb
-
-# Dry-run mode (safe preview)
-DRY_RUN=true ./sg-force-delete.sh sg-aaa sg-bbb
+./sg-dependency-analyzer.sh \
+  --expected-account "$EXPECTED_ACCOUNT" \
+  --region "$AWS_REGION" \
+  --vpc-id "$VPC_ID" \
+  --group-id "$SECURITY_GROUP_ID"
 ```
 
+輸出會列出目標及查詢所回報的關係。`none reported` 只表示這些查詢在各自回傳結果時沒有找到符合項目。
 
----
+## 分析結果無法證明什麼
 
-## 刪除前檢查
+分析器僅透過 STS 檢查呼叫者身分，並透過 EC2 Describe API 查詢上述關係。它不會將 Security Group 對應至 EKS Cluster 或受管 EKS 資源，也不會建立完整的 EKS 相依圖。它也不檢查 Infrastructure as Code、Launch Template、部署系統、外部資源清單、無法查詢到的跨帳戶相依性、未來使用計畫或團隊擁有權。因此，它無法證明刪除安全。操作者若考慮另行刪除，仍須先確認擁有團隊及資源生命週期。
 
-正式執行前，使用 `aws sts get-caller-identity` 確認呼叫者帳戶，並核對 Region、VPC、安全群組名稱與 EKS 標籤。`DRY_RUN=true` 只會驗證預計執行的動作，無法證明 AWS 一定會接受規則撤銷或刪除。正式執行後，再查詢一次安全群組，確認它已不存在。若刪除回傳 `DependencyViolation`，保留完整 AWS 錯誤內容並繼續找出服務附掛，不要無限重試。
+AWS 文件指出，若 Security Group 附掛在 Instance 或 Network Interface、被同一 VPC 的其他 Security Group 引用，或具有 VPC 關聯，`DeleteSecurityGroup` 可能回覆 `DependencyViolation`。這說明為何 ENI 為零仍不足以決定能否刪除，但相依性報告本身不是刪除核准。
 
-不要把所有 `describe-security-groups` 失敗都當成「找不到資源」。工作階段過期、存取遭拒或 Region 錯誤，都與群組已刪除不同。此腳本遇到任何 AWS 查詢失敗都會停止；若 AWS 回傳 `InvalidGroup.NotFound`，應先核對呼叫者帳戶與 Region，再記錄目標已不存在。
+## 參考資料
 
----
-
-## 常見錯誤與處理方式
-
-- **`DependencyViolation`（相依性錯誤）**
-  → 重新執行腳本；若問題持續，檢查 ELB／NLB、VPC Endpoint、RDS 或 EFS 是否仍有引用。
-
-- **`AuthFailure`（驗證失敗）**
-  → 確認 `--profile` 與 `--region`，並使用以下指令確認目前身分：
-
-```bash
-# Check ENI attachment (0 = safe)
-aws ec2 describe-network-interfaces   --filters "Name=group-id,Values=<sg-id>"   --region $REGION --profile $PROFILE   --output json | jq '.NetworkInterfaces | length'
-
-# Check SG details to avoid deleting new ones
-aws ec2 describe-security-groups   --group-ids <sg-id>   --region $REGION --profile $PROFILE   --output table
-```
-
-
-- **誤刪風險**
-  → 刪除前務必檢查 `GroupName`、建立時間與標籤（`aws:eks:cluster-name`），確認它是舊資源。
-
-## 證據與操作限制
-
-清理邏輯會略過預設群組及仍附掛 ENI 的群組，移除輸入／輸出的安全群組引用後，再提出刪除請求。Dry Run 成功只代表預計執行的動作已通過檢查。請保留 `delete-security-group` 的 AWS CLI 回應，以及後續 `describe-security-groups` 的查詢結果作為完成證據。現有 Codex 對話紀錄沒有證明曾實際刪除 EKS 安全群組的獨立事件，因此不應將這套程序描述為已確認的線上清理成果。
+- [Amazon EC2 `DeleteSecurityGroup` API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DeleteSecurityGroup.html)
+- [AWS CLI `describe-security-groups` 篩選條件](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-security-groups.html)
+- [AWS CLI `describe-security-group-vpc-associations`](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-security-group-vpc-associations.html)
+- [Amazon EC2 API 的 Eventual Consistency](https://docs.aws.amazon.com/ec2/latest/devguide/eventual-consistency.html)

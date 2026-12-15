@@ -1,66 +1,71 @@
-GitHub Actions Job 等待 Runner，不一定代表 Kubernetes 容量不足。使用 Actions Runner Controller（ARC）時，請求會經過多個邊界：GitHub 選擇 Runner Group 與 Label、ARC 接收請求、建立 Runner Pod，最後由 Pod 註冊並接手 Job。
+# Kubernetes 上的 Self-Hosted GitHub Actions Runner 疑難排解
 
-HomeLab 中曾遇到 Job 長時間等待、畫面只顯示一個 Active Runner，以及 [REDACTED_ENVIRONMENT] Runner 沒有接到工作。有效的處理方式是先找出請求在哪一個邊界停住。
+GitHub Actions Job 等待 Runner，不一定代表 Kubernetes 容量不足。使用 Actions Runner Controller（ARC）時，請求會經過多個邊界：GitHub 選擇 Runner Group 與 Label、ARC 接收 Job、Kubernetes 排程 Runner Pod，最後由 Runner 註冊並接手工作。
 
-事件紀錄包含：開發環境的 Scale Set 指向與 Terraform 管理 Runner 憑證不同的 Namespace；[REDACTED_ENVIRONMENT] Runner Pod 因 Worker CPU 配額不足而 Pending；以及 Scale Set 上限為兩個 Runner，但 Workflow 仍序列建置多個映像。紀錄中的擴容提案並未確認已套用。
+本文依照這些邊界整理診斷流程，並使用明確標示的合成排程範例。本文不描述任何原始事件的環境或量測結果。
 
 ## 沿著請求路徑從 GitHub 查到 Pod
 
 ### 1. 檢查 Job 要求的 Label
 
-查看 Workflow 的 `runs-on` 與 Runner Group 限制，並與 ARC Runner Scale Set 宣告的 Label 和 Group 比對。兩者不一致時，即使叢集正常，也可能沒有任何合格 Runner 可以接手。
+查看 Job 的 `runs-on` Label 與 Runner Group。若沒有符合兩者的 Runner，Job 就無法派送。
 
-### 2. 確認 GitHub 是否已指派 Runner
+### 2. 確認 GitHub 是否已派送工作
 
-區分 Job 仍在 Queue 中，還是已指派 Runner、但 Runner 尚未啟動。Job 狀態能指出接下來應檢查匹配條件、擴容、註冊或執行階段。
+確認 Job 是否正在等待符合條件的 Runner。只有一個 Active Runner 可能是預期狀態，例如只有一個符合條件的 Job 指向該 Scale Set、Scale Set 上限為一，或 GitHub Actions Concurrency Group 限制相關 Job 或 Run 的同時執行數。檢查 Concurrency 設在 Workflow 層級或 Job 層級；只序列化 Workflow Run，不代表同一個 Run 內的平行 Job 也會受限。
 
 ### 3. 檢查 ARC 控制路徑
 
-查看 Controller 與 Listener Pod、日誌及 Scale Set 狀態。確認 GitHub App 或註冊設定有效，但不要輸出憑證值。如果 ARC 完全沒有看到 Queue 中的 Job，先查 Controller 到 GitHub 的連線路徑，再調整 Pod 資源。
+查看 Listener／Controller Event 與 Log，確認 ARC 是否收到 Job 並要求建立 Runner。若沒有建立 Pod，優先檢查 Label、Runner Group 權限、Scale Set 設定及控制器事件。
 
-### 4. 檢查 Runner Pod 與節點容量
+### 4. 檢查 Runner Pod 與 Node 容量
 
-若 ARC 已建立 Runner，確認 Pod 是 Pending、無法拉取映像、啟動失敗，還是已成功註冊。接著檢查節點壓力、Pod 事件與排程限制。
+若已建立 Pod，檢查狀態與 Event。當 `PodScheduled=False` 或 Event 出現 `FailedScheduling` 時，再比較資源 Request、Node 的 `Allocatable` 資源、Taint、Affinity、Selector 與 Quota。單看 `Pending` 階段無法判定是排程失敗；它也可能是在等待映像檔、Volume 或初始化程序。
 
-[REDACTED_ENVIRONMENT] 案例中，Listener 收到 Job 並要求建立 Runner Pod，但 Pod 一直停在 Pending。Worker CPU Request 約為 [REDACTED_CAPACITY]／[REDACTED_CAPACITY] 與 [REDACTED_CAPACITY]／[REDACTED_CAPACITY]。這是排程／配額問題，並不能據此認定 GitHub Token 或 Argo CD 有問題。當時提議增加 Worker vCPU，但沒有確認已 Apply。
+### 合成排程容量範例
+
+**合成模型，非實際環境量測。** 假設只有一個符合條件的 Node，CPU Allocatable 為 2000m。現有已排程 Pod 的有效 CPU Request 合計為 1900m，剩餘 100m。新 Runner Pod 的有效 CPU Request 為 250m，因此單以 CPU Request 判斷，無法排入該 Node。
+
+| 模型輸入 | 合成數值 |
+| --- | ---: |
+| Node CPU Allocatable | 2000m |
+| 現有 Pod 的有效 CPU Request | 1900m（95%） |
+| 剩餘 CPU Request 容量 | 100m |
+| 新 Runner Pod 的有效 CPU Request | 250m |
+| 此模型的結果 | 依此容量快照，無法排入該 Node |
+
+此模型將 250m 設為一個假定的有效 Pod Request。對實際 Pod，應依其應用程式與 Init Container Request、Sidecar 行為，以及適用時的 Pod Overhead，並參照使用中的 Kubernetes 版本，計算有效 Request。此模型假設只有一個符合條件的 Node、沒有其他資源或放置限制，也沒有可透過 Priority Preemption 釋放足夠 CPU 的低優先序 Pod。實際結果會受有效 Request、其他符合條件的 Node、Taint、Affinity、Quota、其他資源 Request 與優先序／搶占政策影響。以上數值僅供說明，不是任何事件或部署的觀測值。
 
 ```bash
-kubectl get pods -A -o wide | grep -i runner
-kubectl describe pod <runner-pod> -n <namespace>
-kubectl logs <runner-pod> -n <namespace>
-kubectl get events -n <namespace> --sort-by=.lastTimestamp
+kubectl describe pod <runner-pod> -n <runner-namespace>
+kubectl describe node <node-name>
+kubectl get events -n <runner-namespace> --sort-by=.lastTimestamp
 ```
 
+## Namespace 與憑證參照檢查
 
-## 為什麼同時只有一個 Runner
+Kubernetes Secret 具有 Namespace 範圍。確認 Runner Scale Set 及其控制器指向預期 Namespace，並確認所需憑證位於實際消費該憑證的元件所預期的 Namespace。不要只為了讓 Pod 啟動就把 Secret 值複製到其他 Namespace；應先確認參照路徑與存取邊界。
 
-若只有一個 Job 符合條件、Concurrency 受限，或 Scale Set 設定限制 Replica 數量，Active Runner 只有一個可能是預期行為。先確認是否有多個帶有相容 Label 的 Job 正在等待，再比對 Queue、Scale Set 上限與 Pod 排程狀態。
+## Workflow 平行度與 Runner 容量是不同問題
 
-若多個獨立 Docker 元件都在同一個序列 Job 中建置，拆成不同 Job 可以增加平行度。測試、相依關係與發布條件仍要明確設定，避免為了縮短時間而讓不完整的 Build 發布成無效版本。
+Scale Set 無法平行執行同一個 GitHub Actions Job 內的多個 Step。若多個獨立映像是在同一 Job 的不同 Step 建置，它們會依序執行。若相依關係允許，拆成不同 Job 可讓不同 Runner 同時處理；但測試、相依關係及發布條件仍須保持明確。
 
-當時的 Workflow 在單一 Docker Job 中建置兩個映像。ARC 的 `maxRunners: 2` 無法平行執行同一個 Job 內的不同 Step；必須先讓 Workflow 宣告獨立 Job，GitHub 才能同時派送。
+## 安全的疑難排解順序
 
-## Namespace 與 Secret 不一致
+1. 記錄等待中的 Job、要求的 Label 與 Runner Group。
+2. 確認 GitHub 是否已將工作派送給符合條件的 Runner。
+3. 檢查 ARC Listener／Controller Event，以及是否已要求建立 Runner Pod。
+4. 若 Pod 為 `Pending`，檢查 Event，並比較有效 Request、符合條件 Node 的 `Allocatable` 資源與放置限制。
+5. 檢查 Namespace 範圍內的憑證參照，不要暴露或複製 Secret 值。
+6. 修改容量前，比對 Scale Set 上限與 Workflow Job 邊界。
+7. 修改後確認 Runner 已註冊並完成測試 Job；單有設定變更不代表已恢復。
 
-一次開發 Runner 事件中，Scale Set 指向 `github-runner-dev`，但 Terraform 預設值以及所需的 Token／Harbor Secret 都位於 `github-runner`。Listener 因此無法在目標 Namespace 找到預期 Secret。修正方式是在該獨立叢集內讓 Overlay 與資源所屬 Namespace 一致，再檢查渲染後的 Manifest 與 Listener 事件。不要只為了讓 Pod 啟動就把 Secret 值複製到其他 Namespace；應建立單一的 Namespace／所有權契約，並讓 Secret Reference 留在該處。
+## 參考資料
 
-## 常見故障徵兆
-
-| 症狀 | 優先檢查項目 |
-|---|---|
-| Job 等待，但沒有 Runner Pod | `runs-on`、Runner Group、ARC Listener 與 Scale Set 上限 |
-| Runner Pod 為 Pending | 節點容量、Affinity、Taint 與資源 Request |
-| Pod 已啟動卻沒有成為 Runner | 註冊路徑、權限與 Runner 日誌 |
-| 所有 Job 都由同一個 Runner 接手 | Label、Concurrency、Replica 上限與 Queue 數量 |
-| Runner Online，但 Workflow 沒有選到它 | Workflow 中的 Label／Group 是否完全相符 |
-
-## 安全的排查順序
-
-1. 記錄 Job 狀態與要求的 Label。
-2. 確認 ARC 是否收到 Job，並要求建立 Runner。
-3. 檢查 Controller、Listener 與 Scale Set 狀態。
-4. 查看 Runner Pod 與排程事件。
-5. 確認註冊狀態與 Label 匹配。
-6. 只有前述檢查指出容量不足時，才調整容量。
-
-依照這個順序排查，可以避免在 Label 不符時重啟健康的 Controller，也能把 Runner 基礎設施問題與 Workflow 設計問題分開，讓修正落在真正負責該故障的層級。
+- [GitHub：使用 Actions Runner Controller 部署 Runner Scale Set](https://docs.github.com/en/actions/how-tos/manage-runners/use-actions-runner-controller/deploy-runner-scale-sets)
+- [GitHub Actions Workflow 與 Job Concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+- [Kubernetes kube-scheduler](https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/)
+- [Kubernetes Node Allocatable 資源](https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/)
+- [Kubernetes 資源 Request 與 Limit](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+- [Kubernetes 有效 Pod Request 與 Limit](https://kubernetes.io/docs/concepts/resource-management/effective-pod-requests-limits/)
+- [Kubernetes Pod 優先序與 Preemption](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/)

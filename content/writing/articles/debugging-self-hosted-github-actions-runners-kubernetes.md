@@ -1,67 +1,71 @@
 # Debugging Self-Hosted GitHub Actions Runners on Kubernetes
 
-A GitHub Actions job waiting for a runner is not automatically a Kubernetes capacity problem. With Actions Runner Controller (ARC), the job passes through several boundaries: GitHub selects a runner group and labels, ARC observes the request, a runner Pod is created, and the Pod registers and accepts the job.
+A GitHub Actions job waiting for a runner is not automatically a Kubernetes capacity problem. With Actions Runner Controller (ARC), the request crosses several boundaries: GitHub selects a runner group and labels, ARC observes the job, Kubernetes schedules a runner Pod, and the runner registers to receive work.
 
-HomeLab runner incidents included jobs waiting, only one active runner appearing, and [REDACTED_ENVIRONMENT] runners not receiving work. The reliable fix was to diagnose the boundary where the request stopped.
-
-The recorded incidents included a dev scale set pointing at a different namespace from the Terraform-managed runner credentials, [REDACTED_ENVIRONMENT] runner Pods Pending near the worker CPU quota, and a workflow that built multiple images serially despite a scale-set limit of two. The capacity proposal was not applied in the recorded session.
+This guide follows those boundaries and uses a clearly labeled synthetic scheduling example. It asserts no environment attribution or observed measurements.
 
 ## Follow the request from GitHub to the Pod
 
 ### 1. Read the job's requested labels
 
-Inspect the workflow's `runs-on` value and the runner group restrictions. Compare them with the labels and group advertised by the ARC runner scale set. A mismatch can leave a healthy cluster with no eligible runner.
+Check the job's `runs-on` labels and runner group. A queued job cannot be assigned if no eligible runner matches both.
 
 ### 2. Check whether GitHub has assigned a runner
 
-Distinguish a queued job from one that has been assigned but whose runner has not started. The job state tells you whether to focus on matching, scale-up, registration or execution.
+Confirm that the job is queued for a compatible runner. One active runner can be expected when only one eligible job targets the scale set, the scale-set maximum is one, or a GitHub Actions concurrency group limits the relevant job or run. Check whether concurrency is set at the workflow or job level; serializing workflow runs does not by itself prevent parallel jobs inside one run.
 
 ### 3. Inspect ARC's control path
 
-Check the controller and listener Pods, their logs and the scale-set status. Confirm that the GitHub App or registration configuration is valid without printing its credential values. If ARC never observes the queued job, investigate the controller-to-GitHub path before changing Pod resources.
+Check listener/controller events and logs to see whether ARC observed the job and requested a runner. If no Pod is created, investigate labels, runner group access, scale-set configuration, and controller events.
 
-### 4. Inspect runner Pods and node capacity
+### 4. Inspect the runner Pod and node capacity
 
-If ARC creates a runner, check whether the Pod is Pending, unable to pull its image, failing startup or registering successfully. Then inspect node pressure, Pod events and scheduling constraints.
+If a Pod is created, inspect its status and events. When `PodScheduled=False` or events report `FailedScheduling`, compare resource requests with node `Allocatable` resources, taints, affinity, selectors, and quotas. The `Pending` phase alone does not prove a scheduling failure; it can also include image, volume, or initialization waits.
 
-In the [REDACTED_ENVIRONMENT] case, the listener received jobs and ARC requested runner Pods, but the Pods remained Pending. Worker CPU requests were approximately [REDACTED_CAPACITY]/[REDACTED_CAPACITY] and [REDACTED_CAPACITY]/[REDACTED_CAPACITY]. This was a scheduling/quota problem, not evidence of a GitHub token or Argo CD failure. Increasing worker vCPU was proposed as the next capacity change; there was no apply confirmation.
+### Synthetic scheduling-capacity example
+
+**Synthetic model—not observed environment data.** Assume one node is eligible and has 2000m CPU allocatable. Existing scheduled Pods have 1900m of effective CPU requests, leaving 100m of request capacity. The new runner Pod has an effective CPU request of 250m, so it cannot fit on that node by CPU requests alone.
+
+| Model input | Synthetic value |
+| --- | ---: |
+| Node CPU allocatable | 2000m |
+| Existing Pods’ effective CPU requests | 1900m (95%) |
+| Remaining CPU request capacity | 100m |
+| New runner Pod effective CPU request | 250m |
+| Result in this model | Not schedulable on this node with this snapshot |
+
+The 250m is a stipulated effective Pod request for this model. For a real Pod, calculate the effective request from its application and init-container requests, sidecar behavior, and Pod overhead where configured, using the Kubernetes version in use. This model assumes one eligible node, no other resource or placement constraints, and no lower-priority Pod eligible for preemption that would make the runner fit. In real clusters, effective requests, other eligible nodes, taints, affinity, quotas, other resource requests, and priority/preemption policy can change the result. The values are illustrative, not observations from an incident or deployment.
 
 ```bash
-kubectl get pods -A -o wide | grep -i runner
-kubectl describe pod <runner-pod> -n <namespace>
-kubectl logs <runner-pod> -n <namespace>
-kubectl get events -n <namespace> --sort-by=.lastTimestamp
+kubectl describe pod <runner-pod> -n <runner-namespace>
+kubectl describe node <node-name>
+kubectl get events -n <runner-namespace> --sort-by=.lastTimestamp
 ```
 
-## Why only one runner can be active
+## Namespace and credential-reference checks
 
-An active count of one can be expected if only one job is eligible, concurrency is limited, or the scale-set configuration caps replicas. First determine whether multiple jobs are actually queued with compatible labels. Then compare the queue with the scale-set limits and Pod scheduling.
+Kubernetes Secrets are namespace-scoped. Check that the runner scale set and its controller reference the intended namespace and that required credentials are available in the namespace expected by the component that consumes them. Do not copy secret values to another namespace merely to make a Pod start; confirm the reference path and access boundary first.
 
-When several independent Docker components are built in one serial job, splitting them into separate jobs can increase parallelism. Keep tests, dependencies and publication conditions explicit: parallel execution should shorten the workflow without allowing a partial build to publish an invalid release.
+## Workflow concurrency is separate from runner capacity
 
-The workflow in question built two images inside a single Docker job. ARC's `maxRunners: 2` cannot parallelize steps inside that one job; the workflow must expose independent jobs for GitHub to dispatch concurrently.
-
-## Namespace and secret mismatch
-
-In a development runner incident, the scale set targeted `github-runner-dev`, while Terraform defaults and the required token/Harbor secrets were in `github-runner`. The listener could not find the expected secret in its target namespace. The fix was to align the overlay with the namespace that owns the resources in that separate cluster, then check the rendered manifests and listener events. Do not copy secret values between namespaces just to make a Pod start; establish one namespace/ownership contract and keep secret references there.
-
-## Common failure signatures
-
-| Symptom | First checks |
-|---|---|
-| Job waits, no runner Pod appears | `runs-on`, runner group, ARC listener and scale-set limits |
-| Runner Pod is Pending | node capacity, affinity, taints and resource requests |
-| Pod starts but never becomes a runner | registration path, permissions and runner logs |
-| One runner receives all jobs | labels, concurrency, max replicas and queued-job count |
-| Runner is online but a workflow never selects it | exact label/group match in the workflow |
+A scale set cannot parallelize steps inside one GitHub Actions job. If independent image builds are separate steps in one job, they run sequentially. Splitting them into separate jobs can allow separate runners to work concurrently, provided dependencies, tests, and publication conditions remain explicit.
 
 ## A safe troubleshooting order
 
-1. Record the job state and requested labels.
-2. Confirm whether ARC observed the job and requested a runner.
-3. Inspect controller, listener and scale-set status.
-4. Inspect the runner Pod and scheduling events.
-5. Confirm registration and label matching.
-6. Change capacity only after the previous checks show a capacity bottleneck.
+1. Record the queued job, requested labels, and runner group.
+2. Confirm whether GitHub assigned the job to an eligible runner.
+3. Check ARC listener/controller events and whether a runner Pod was requested.
+4. If the Pod is `Pending`, inspect its events and compare effective requests with each eligible node's `Allocatable` resources and placement constraints.
+5. Check namespace-scoped credential references without exposing or duplicating secret values.
+6. Compare scale-set limits and workflow job boundaries before changing capacity.
+7. After a change, verify runner registration and completion of a test job; do not treat a configuration edit alone as proof of recovery.
 
-This order avoids restarting a healthy controller when the actual problem is a label mismatch. It also separates runner infrastructure from workflow design, so the fix addresses the layer that owns the failure.
+## References
+
+- [GitHub: Deploying runner scale sets with Actions Runner Controller](https://docs.github.com/en/actions/how-tos/manage-runners/use-actions-runner-controller/deploy-runner-scale-sets)
+- [GitHub Actions workflow and job concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+- [Kubernetes kube-scheduler](https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/)
+- [Kubernetes Node Allocatable resources](https://kubernetes.io/docs/tasks/administer-cluster/reserve-compute-resources/)
+- [Kubernetes resource requests and limits](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+- [Kubernetes effective Pod requests and limits](https://kubernetes.io/docs/concepts/resource-management/effective-pod-requests-limits/)
+- [Kubernetes Pod Priority and Preemption](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/)

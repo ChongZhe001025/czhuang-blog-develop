@@ -111,7 +111,7 @@
       },
       {
         "node": {
-          "excerpt": "Safely remove old EKS security groups, auto-cleaning references first.",
+          "excerpt": "Review EC2-visible ENI associations, security-group reference IDs, and VPC associations before considering deletion. The read-only analyzer does not certify deletion safety.",
           "featured": false,
           "note_tech_type": {
             "name": "#AWS #EKS #Shell"
@@ -122,7 +122,7 @@
           },
           "portfolio_visible": false,
           "slug": "destroy-eks-security-group",
-          "title": "EKS Residual Security Group Cleanup",
+          "title": "Inspecting EKS Security Group Dependencies Before Deletion",
           "writing_priority": "P0",
           "writing_order": 4
         }
