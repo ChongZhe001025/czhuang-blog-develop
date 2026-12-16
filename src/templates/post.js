@@ -53,14 +53,7 @@ const Post = ({ location, pageContext }) => {
 
     useEffect(() => {
         let cancelled = false;
-        const markdownPromise = pageMarkdown
-            ? Promise.resolve(pageMarkdown)
-            : post?.html
-                ? fetch(post.html).then((response) => {
-                    if (!response.ok) throw new Error(`Unable to load article (${response.status})`);
-                    return response.text();
-                })
-                : Promise.resolve("");
+        const markdownPromise = Promise.resolve(pageMarkdown || "");
 
         markdownPromise
             .then((markdown) => {

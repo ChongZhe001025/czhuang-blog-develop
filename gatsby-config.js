@@ -4,15 +4,28 @@
 
 const path = require("path");
 const remarkGfm = require("remark-gfm");
+const siteUrl = (process.env.SITE_URL || "https://blog.czhuang.dev").replace(/\/$/, "");
+const legacyRouteSlugs = [
+    "my-profile",
+    "this-blog",
+    "vendor-collaboration-environment",
+    "AutoSEL",
+    "TickBoard",
+    "sideproj-eks",
+];
+const legacyRoutePaths = legacyRouteSlugs.flatMap((slug) => [
+    `/${slug}/`,
+    `/en/${slug}/`,
+    `/zh-Hant/${slug}/`,
+]);
 
 const config = {
     siteMetadata: {
-        siteUrl: process.env.SITEURL || 'https://blog.czhuang.dev/',
+        siteUrl,
         title: 'Chongzhe Huang | Platform Engineering & SRE',
         description: 'SRE and platform engineering work across cloud infrastructure, Kubernetes, GitOps, automation, and container security.',
         author: 'Chongzhe Huang',
         image: '/logo.png',
-        twitterUsername: '@your_twitter',
     },
     // Avoid potential 404 page-data write issues; keep author-defined slashes
     trailingSlash: 'ignore',
@@ -70,11 +83,13 @@ const config = {
             resolve: `gatsby-plugin-sitemap`,
             options: {
                 output: `/sitemap.xml`,
+                excludes: legacyRoutePaths,
             },
         },
         {
             resolve: `gatsby-plugin-robots-txt`,
             options: {
+                sitemap: `${siteUrl}/sitemap.xml/sitemap-index.xml`,
                 policy: [{ userAgent: '*', allow: '/' }],
             },
         },

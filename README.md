@@ -41,13 +41,11 @@ The repository's Pages source should be set to **GitHub Actions**. The workflow 
 ```text
 content/
 ├── writing/
-│   ├── articles/          Published Writing Markdown and zh-Hant companions
-│   └── archive/            Older notes kept out of the public site
+│   └── articles/           Published Writing Markdown and zh-Hant companions
 ├── work/                  Published Work case studies and zh-Hant companions
 └── portfolio/
     ├── *.md                Published Portfolio case studies
-    ├── zh-Hant/            Traditional Chinese Portfolio content
-    └── drafts/              Unpublished editorial drafts
+    └── zh-Hant/            Traditional Chinese Portfolio content
 
 src/
 ├── data/                  Metadata catalogs and legacy source data
@@ -55,18 +53,15 @@ src/
 │   ├── portfolio.js        Portfolio listing metadata and content paths
 │   ├── writingArticles.json Writing listing metadata and content paths
 │   ├── site.json           Site metadata, navigation, and social links
-│   ├── posts.json          Legacy post metadata
-│   └── archive/             Unused historical snapshots
+│   └── posts.json          Legacy HTML route aliases
 ├── components/             Shared React components
 ├── pages/                  Standalone pages and Work listing page
 ├── templates/              Gatsby page templates
 ├── i18n/                   UI and legacy article fallback translations
-├── styles/                 Global styles
-└── utils/                  Shared helpers
+└── styles/                 Global styles
 
 static/
-├── images/                 Profile, case-study, and site images
-└── posts/                  Legacy Markdown pages still served by existing routes
+└── images/                 Profile, case-study, and site images
 ```
 
 Content ownership is intentionally split:
@@ -74,7 +69,7 @@ Content ownership is intentionally split:
 - Writing metadata lives in `src/data/writingArticles.json`; full content lives in `content/writing/articles/`.
 - Work metadata lives in `src/data/work.js`; full content lives in `content/work/`.
 - Portfolio metadata lives in `src/data/portfolio.js`; full content lives in `content/portfolio/`.
-- `content/**/drafts/`, `content/writing/archive/`, `static/posts/`, and `src/data/archive/` are not part of the new published-content workflow.
+- `src/data/posts.json` preserves selected legacy HTML routes as localized redirect pages to canonical content. The former raw `/posts/*.md` URLs are no longer published and return 404.
 - `public/` and `.cache/` are Gatsby-generated directories and should not be edited manually.
 
 ### Add a Writing article
@@ -84,7 +79,7 @@ Content ownership is intentionally split:
 3. Add the title, summary, topic, category (`technical` or `reflection`), priority, rank, slug, `contentFile`, and `contentFileZh` paths to `src/data/writingArticles.json`.
 4. Add Traditional Chinese title and summary strings to `src/i18n/LanguageContext.js`.
 
-Legacy Markdown pages under `static/posts/` use a same-named translation under `static/posts/zh-Hant/`. Keep fenced executable examples identical; translate prose and human-readable diagram labels. `src/i18n/articleTranslations.js` is a fallback for older pages without a companion file.
+Legacy HTML route aliases are generated from `src/data/posts.json`. Each alias uses a static HTML meta refresh, a client-side replacement, a canonical link to its destination, and a visible fallback link. GitHub Pages does not provide the server-side HTTP 301 behavior for these generated pages.
 
 The Gatsby page routes are generated from `writingArticles.json`; no route needs to be added by hand.
 

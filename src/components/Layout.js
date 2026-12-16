@@ -13,6 +13,9 @@ const DefaultLayout = ({ children, bodyClass }) => {
     const site = siteData.layoutSettings.edges[0].node;
     const { language, setLanguage, t } = useLanguage();
     const location = useLocation();
+    const languageSwitchPath = bodyClass === "not-found" || /^\/(?:en\/|zh-Hant\/)?404(?:\.html)?\/?$/.test(location?.pathname || "")
+        ? "/"
+        : location.pathname;
 
     const githubUrl = site.github;
     const organizationUrl = site.organization;
@@ -96,7 +99,7 @@ const DefaultLayout = ({ children, bodyClass }) => {
                                         <Link
                                             className="site-language-button"
                                             aria-current={language === "en" ? "page" : undefined}
-                                            to={localizedPath(location.pathname, "en")}
+                                            to={localizedPath(languageSwitchPath, "en")}
                                             onClick={() => setLanguage("en")}
                                         >
                                             EN
@@ -104,7 +107,7 @@ const DefaultLayout = ({ children, bodyClass }) => {
                                         <Link
                                             className="site-language-button"
                                             aria-current={language === "zh" ? "page" : undefined}
-                                            to={localizedPath(location.pathname, "zh")}
+                                            to={localizedPath(languageSwitchPath, "zh")}
                                             onClick={() => setLanguage("zh")}
                                         >
                                             繁中

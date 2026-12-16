@@ -7,8 +7,8 @@ import { localizedPath, useLanguage } from "../i18n/LanguageContext";
 const NotFoundPage = () => {
     const { language, t } = useLanguage();
 
-    return <Layout>
-    <Seo title="404: Not found" description={t("Page not found - Chongzhe Huang")} />
+    return <Layout bodyClass="not-found">
+    <Seo title="404: Not found" description={t("Page not found - Chongzhe Huang")} noindex />
         <div className="container work-page not-found-page">
             <header className="work-page-header">
                 <p className="portfolio-eyebrow">404</p>

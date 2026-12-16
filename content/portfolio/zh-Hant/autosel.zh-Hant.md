@@ -33,6 +33,24 @@ AutoSEL 是一個以自動化 Docker 容器的 SELinux 政策產生與套用為�
 - 專案文件包含自動產生與重新載入政策的示範，也包含對特權操作、掛載與系統能力的限制。
 - 這些是專案示範結果，未宣稱正式環境部署、規模效能基準或營運影響量測。
 
+## 示範證據
+
+以下原始終端畫面記錄專案示範。不可逆的不透明遮罩已移除本機路徑、暫時性容器識別資訊與名稱，以及操作時間；畫面中可見的政策產生與控管輸出均維持原始內容。這些是專案歷史示範，不代表正式環境驗證。
+
+![自動產生政策輸出](/images/autosel/console/generate-policy-automatically.png)
+
+![自動重新載入政策輸出](/images/autosel/console/load-policy-automatically.png)
+
+![特權容器政策輸出](/images/autosel/console/generate-policy-privileged.png)
+
+![裝置存取政策輸出](/images/autosel/console/generate-policy-device.png)
+
+![套用控管前的主機掛載政策](/images/autosel/console/generate-policy-mount-before.png)
+
+![套用控管後的主機掛載政策](/images/autosel/console/generate-policy-mount-after.png)
+
+![系統能力政策輸出](/images/autosel/console/generate-policy-capability.png)
+
 ## 限制與後續工作
 
 - 重新套用政策可能需要停止並替換容器，因此必須評估工作負載中斷與資料處理方式。

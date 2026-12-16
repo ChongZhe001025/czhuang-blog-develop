@@ -18,7 +18,7 @@ const readContentMarkdown = (contentFile) => {
 
 /**
  * Here is the place where Gatsby creates the URLs for all the
- * posts, portfolio, pages and note that we fetched from the Ghost site.
+ * posts, portfolio, pages, and notes from the repository's content catalogs.
  */
 exports.createPages = async ({ actions }) => {
     const { createPage } = actions;
@@ -32,6 +32,7 @@ exports.createPages = async ({ actions }) => {
     const noteTemplate = path.resolve(`./src/templates/note.js`);
     const aboutTemplate = path.resolve(`./src/templates/about.js`);
     const postTemplate = path.resolve(`./src/templates/post.js`);
+    const legacyRedirectTemplate = path.resolve(`./src/templates/legacy-redirect.js`);
     const indexTemplate = path.resolve(`./src/templates/index.js`);
     const workCaseTemplate = path.resolve(`./src/templates/work-case-study.js`);
     const workPageTemplate = path.resolve(`./src/pages/work.js`);
@@ -169,30 +170,24 @@ exports.createPages = async ({ actions }) => {
         // a `/:slug/` permalink.
         node.url = `/${node.slug}/`;
 
-        // Load Markdown-backed legacy notes at build time and pair them with an
-        // optional Traditional Chinese companion under static/posts/zh-Hant/.
-        let markdown;
-        let markdownZh;
-        if (node.html && node.html.startsWith("/posts/")) {
-            const markdownPath = path.join(__dirname, "static", node.html.slice(1));
-            if (fs.existsSync(markdownPath)) {
-                markdown = fs.readFileSync(markdownPath, "utf8");
-                const localizedPath = path.join(path.dirname(markdownPath), "zh-Hant", path.basename(markdownPath));
-                if (fs.existsSync(localizedPath)) {
-                    markdownZh = fs.readFileSync(localizedPath, "utf8");
-                }
-            }
+        if (node.redirectTo) {
+            createLocalizedPage({
+                pagePath: node.url,
+                component: legacyRedirectTemplate,
+                context: {
+                    title: node.title,
+                    summary: node.excerpt,
+                    redirectTo: node.redirectTo,
+                },
+            });
+            return;
         }
 
         createLocalizedPage({
             pagePath: node.url,
             component: postTemplate,
             context: {
-                // Data passed to context is available
-                // in page queries as GraphQL variables.
                 slug: node.slug,
-                markdown,
-                markdownZh,
             },
         });
     });

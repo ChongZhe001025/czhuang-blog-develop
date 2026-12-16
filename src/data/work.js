@@ -160,7 +160,6 @@ module.exports = [
         "status": "Architecture designed",
         "statusDetail": "Partial IAM implementation",
         "summary": "An isolation and access-governance design for external developers, with only part of the IAM configuration implemented and statically validated.",
-        "detailUrl": "/vendor-collaboration-environment/",
         "contentFile": "content/work/vendor-environment-design.md",
         "contentFileZh": "content/work/zh-Hant/vendor-environment-design.zh-Hant.md"
     },

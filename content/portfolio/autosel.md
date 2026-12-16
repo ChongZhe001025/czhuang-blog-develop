@@ -33,6 +33,24 @@ The container policy lifecycle is:
 - The project documentation includes demonstrations of automatic policy generation and reload as well as restrictions on privileged operations, mounts, and capabilities.
 - These are documented project demonstrations; no production rollout, scale benchmark, or operational impact measurement is claimed.
 
+## Demonstration evidence
+
+These original terminal captures document project demonstrations. Opaque masks remove local paths, transient container identifiers and names, and timestamps; the visible policy-generation and enforcement outputs are unchanged. They are historical project demonstrations, not production validation.
+
+![Automatic policy generation output](/images/autosel/console/generate-policy-automatically.png)
+
+![Automatic policy reload output](/images/autosel/console/load-policy-automatically.png)
+
+![Privileged-container policy output](/images/autosel/console/generate-policy-privileged.png)
+
+![Device-access policy output](/images/autosel/console/generate-policy-device.png)
+
+![Host-mount policy before enforcement](/images/autosel/console/generate-policy-mount-before.png)
+
+![Host-mount policy after enforcement](/images/autosel/console/generate-policy-mount-after.png)
+
+![Capability policy output](/images/autosel/console/generate-policy-capability.png)
+
 ## Limitations and next steps
 
 - Applying regenerated policies can require stopping and replacing a container, so workload interruption and data handling need to be considered.

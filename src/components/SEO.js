@@ -4,7 +4,7 @@ import { useStaticQuery, graphql } from "gatsby";
 import { useLocation } from "@reach/router";
 import { localizedPath } from "../i18n/LanguageContext";
 
-const SEO = ({ title, description, image, pathname, children }) => {
+const SEO = ({ title, description, image, pathname, children, noindex = false }) => {
   const location = useLocation();
   const { site } = useStaticQuery(
     graphql`
@@ -15,7 +15,6 @@ const SEO = ({ title, description, image, pathname, children }) => {
             defaultDescription: description
             siteUrl
             image
-            twitterUsername
           }
         }
       }
@@ -27,7 +26,6 @@ const SEO = ({ title, description, image, pathname, children }) => {
     defaultDescription,
     siteUrl,
     image: defaultImage,
-    twitterUsername,
   } = site.siteMetadata;
 
   const routePath = pathname || location?.pathname || "/";
@@ -52,13 +50,13 @@ const SEO = ({ title, description, image, pathname, children }) => {
       <meta property="og:description" content={seo.description} />
       <meta property="og:image" content={seo.image} />
       <meta property="og:url" content={seo.url} />
-      <link rel="canonical" href={seo.url} />
-      <link rel="alternate" hrefLang="en" href={`${siteUrlBase}${englishPath}`} />
-      <link rel="alternate" hrefLang="zh-Hant" href={`${siteUrlBase}${chinesePath}`} />
-      <link rel="alternate" hrefLang="x-default" href={`${siteUrlBase}${englishPath}`} />
+      {noindex && <meta name="robots" content="noindex,follow" />}
+      {!noindex && <link rel="canonical" href={seo.url} />}
+      {!noindex && <link rel="alternate" hrefLang="en" href={`${siteUrlBase}${englishPath}`} />}
+      {!noindex && <link rel="alternate" hrefLang="zh-Hant" href={`${siteUrlBase}${chinesePath}`} />}
+      {!noindex && <link rel="alternate" hrefLang="x-default" href={`${siteUrlBase}${englishPath}`} />}
       <meta property="og:type" content="website" />
       <meta name="twitter:card" content="summary_large_image" />
-      <meta name="twitter:creator" content={twitterUsername} />
       <meta name="twitter:title" content={seo.title} />
       <meta name="twitter:description" content={seo.description} />
       <meta name="twitter:image" content={seo.image} />

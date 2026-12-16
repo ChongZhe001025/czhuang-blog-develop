@@ -8,15 +8,15 @@
 
 ```mermaid
 flowchart LR
-  A[原始碼 Commit] --> B[GitHub Actions 工作流程]
-  B --> C[自架 Runner]
-  C --> D[測試與建置]
-  D --> E[推送映像至 Harbor]
-  E --> F[掃描映像]
+  A[Commit] --> B[GitHub Actions]
+  B --> C[Self-hosted runner]
+  C --> D[Test and build]
+  D --> E[Push image to Harbor]
+  E --> F[Scan image]
   E --> G[Image Updater]
-  G --> H[GitOps 期望狀態]
-  H --> I[Argo CD 同步]
-  I --> J[Kubernetes Workload]
+  G --> H[GitOps desired state]
+  H --> I[Argo CD sync]
+  I --> J[Kubernetes workload]
 ```
 
 
